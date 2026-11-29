@@ -284,10 +284,20 @@ impl Dock {
                 }
             }
             toplevels::Event::Closed(key) => {
+                let id = {
+                    let list = self.toplevels.borrow();
+                    let index = self.index.borrow();
+                    list.iter()
+                        .find(|t| t.key == key)
+                        .and_then(|t| index.match_app_id(&t.app_id).map(|e| e.id.clone()))
+                };
                 self.toplevels.borrow_mut().retain(|t| t.key != key);
                 self.last_active.borrow_mut().remove(&key);
                 self.minimized_at.borrow_mut().remove(&key);
                 self.pictures.borrow_mut().remove(&key);
+                if let Some(id) = id.filter(|id| !self.has_window(id)) {
+                    self.launches.note_window_closed(&id);
+                }
             }
         }
         self.refresh();
@@ -866,22 +876,25 @@ impl Dock {
     /// A launch the dock heard about on the session bus. Bounce the icon as
     /// for a launch from the dock, when the application has no window yet.
     fn launched_elsewhere(self: &Rc<Self>, seen: launches::Seen) {
-        let id = match seen {
+        let (id, bus_name) = match seen {
             launches::Seen::DesktopFile(path) if path.is_absolute() => {
-                self.desktop_id_for(&gio::File::for_path(&path))
+                (self.desktop_id_for(&gio::File::for_path(&path)), None)
             }
             launches::Seen::DesktopFile(path) => {
                 let id = path.to_string_lossy().into_owned();
-                self.index.borrow().get(&id).map(|e| e.id.clone())
+                (self.index.borrow().get(&id).map(|e| e.id.clone()), None)
             }
             // Only an application GLib starts over D-Bus; another program
             // taking a name that matches a desktop file is not a launch.
-            launches::Seen::BusName(name) => self
-                .index
-                .borrow()
-                .get(&format!("{name}.desktop"))
-                .filter(|e| e.info.boolean("DBusActivatable"))
-                .map(|e| e.id.clone()),
+            launches::Seen::BusName(name) => {
+                let id = self
+                    .index
+                    .borrow()
+                    .get(&format!("{name}.desktop"))
+                    .filter(|e| e.info.boolean("DBusActivatable"))
+                    .map(|e| e.id.clone());
+                (id, Some(name))
+            }
         };
         let Some(id) = id else {
             return;
@@ -892,6 +905,7 @@ impl Dock {
             || model::background_service(&id)
             || self.launching.borrow().contains_key(&id)
             || self.has_window(&id)
+            || !self.launches.should_bounce(&id, bus_name.as_deref())
         {
             return;
         }
